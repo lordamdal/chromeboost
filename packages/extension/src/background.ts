@@ -678,6 +678,18 @@ async function withDebugger<T>(tabId: number, fn: () => Promise<T>): Promise<T> 
     }
     if (lastErr) throw lastErr;
 
+    // A session's tab is usually not the one in front of its window (another
+    // session's or the user's is). Without page focus the renderer drops
+    // dispatched key events, so typing into a background tab inserts nothing.
+    // Focus emulation makes the page behave as focused while we're attached,
+    // without bringing it forward. Best-effort: older Chrome lacks it.
+    await (chrome.debugger as any)
+      .sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true })
+      .catch(() => {});
+    // Let the page process the emulated focus gain before input arrives; a
+    // key dispatched in the same turn is dropped on a tab that never had focus.
+    await new Promise((r) => setTimeout(r, 50));
+
     tabDebuggerRefCount.set(tabId, 1);
     try {
       return await fn();

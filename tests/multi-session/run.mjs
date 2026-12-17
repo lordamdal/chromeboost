@@ -10,6 +10,7 @@
  */
 
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -99,9 +100,23 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Test pages are served over local HTTP: Chrome refuses to let an extension
+// navigate a top-level tab to a data: URL, so data: pages stay about:blank.
+let pageBase = "";
+function startPageServer() {
+  const server = http.createServer((req, res) => {
+    const label = (req.url || "/").replace(/[^A-Z]/g, "").slice(0, 1) || "X";
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><head><title>CB-${label}</title></head><body><h1>${label}</h1><input id="box" value=""></body></html>`);
+  });
+  return new Promise((resolve) => server.listen(0, () => {
+    pageBase = `http://localhost:${server.address().port}`;
+    resolve(server);
+  }));
+}
+
 function pageUrl(label) {
-  const html = `<!doctype html><html><head><title>CB-${label}</title></head><body><h1>${label}</h1><input id="box" value=""></body></html>`;
-  return "data:text/html," + encodeURIComponent(html);
+  return `${pageBase}/${label}`;
 }
 
 function activeUserTab(listing) {
@@ -144,6 +159,8 @@ async function waitTurn(expected) {
 }
 
 async function main() {
+  const pageServer = await startPageServer();
+  pageServer.unref();
   const a = startServer("A");
   const b = startServer("B");
   const sessions = [a, b];
@@ -206,7 +223,9 @@ async function main() {
       record("A and B typed 20 times interleaved", false, String(err));
     }
 
-    const badType = (notes, label) => notes.find((note) => /error|fail|refused|not found/i.test(note));
+    // Judge only the tool's own result line: the response can append hints
+    // (e.g. "flow_capturable ... trial-and-error") that are not failures.
+    const badType = (notes, label) => notes.find((note) => /\b(error|failed|refused|not found)\b/i.test(note.split("\n")[0]));
     record("A keystrokes reported success", !badType(notesA, "A"), badType(notesA, "A") ?? `${notesA.length} calls`);
     record("B keystrokes reported success", !badType(notesB, "B"), badType(notesB, "B") ?? `${notesB.length} calls`);
 
