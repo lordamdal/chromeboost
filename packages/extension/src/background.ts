@@ -414,6 +414,21 @@ async function withDebugger<T>(tabId: number, fn: () => Promise<T>): Promise<T> 
   }
 }
 
+/**
+ * A window some other session is already assigned to and that still exists,
+ * or null when there is none.
+ */
+async function findSharedWindow(): Promise<number | null> {
+  const ids = Object.values(claudeInstances).filter((w): w is number => typeof w === "number");
+  for (const id of ids) {
+    try {
+      const win = await chrome.windows.get(id);
+      if (win?.id !== undefined && win.type === "normal") return win.id;
+    } catch { /* window closed since assignment */ }
+  }
+  return null;
+}
+
 async function getActiveTab(port: number): Promise<chrome.tabs.Tab> {
   let wid = getWindowId(port);
 
@@ -434,10 +449,25 @@ async function getActiveTab(port: number): Promise<chrome.tabs.Tab> {
     } catch { /* best-effort cleanup */ }
   }
 
-  // UNASSIGNED path: do NOT touch the user's currently-focused window.
-  // Creating a brand-new window means chromeboost only ever operates on
-  // tabs it opened itself. Overwriting a user's existing tab (e.g. an
-  // open report, a live chat) would be destructive — they could lose work.
+  // UNASSIGNED path, step 1: if another session already has a window the
+  // user chose ("Use this window"), share it. Every agent session would
+  // otherwise open a window of its own, and with several agents running
+  // the user's screen fills with windows. The new session gets a fresh
+  // tab of its own, so no existing tab is ever navigated away from.
+  const shared = await findSharedWindow();
+  if (shared !== null) {
+    const tab = await chrome.tabs.create({ windowId: shared, url: "about:blank", active: true });
+    if (tab?.id) {
+      await setWindowId(port, shared);
+      return tab;
+    }
+  }
+
+  // UNASSIGNED path, step 2: no window is assigned to any session, so do
+  // NOT touch the user's currently-focused window. Creating a brand-new
+  // window means chromeboost only ever operates on tabs it opened itself.
+  // Overwriting a user's existing tab (e.g. an open report, a live chat)
+  // would be destructive — they could lose work.
   const win = await chrome.windows.create({ focused: true, url: "about:blank" });
   if (!win?.id) throw new Error("Failed to create a new Chrome window for this Claude Code instance.");
   await setWindowId(port, win.id);
