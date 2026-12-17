@@ -23,10 +23,12 @@ const portMeta = new Map<number, { label?: string; host?: string }>();
 
 // Each Claude Code instance is identified by the WebSocket port it connects on
 // (7970-9069). Each instance can be assigned its own Chrome window so multiple
-// CC instances can run automations in parallel without colliding.
+// CC instances can run automations in parallel without colliding. Several
+// instances may share one window; tab ownership below is what keeps them
+// off each other's tabs and off the user's tab.
 let claudeInstances: Record<string, number> = {};
 
-chrome.storage.local.get(["claudeInstances", "claudeWindowId"]).then(async ({ claudeInstances: stored, claudeWindowId: legacy }) => {
+const instancesReady = chrome.storage.local.get(["claudeInstances", "claudeWindowId"]).then(async ({ claudeInstances: stored, claudeWindowId: legacy }) => {
   claudeInstances = (stored as Record<string, number>) ?? {};
   // Migrate legacy single-window storage → port 7970 instance
   if (typeof legacy === "number" && claudeInstances["7970"] === undefined) {
@@ -34,7 +36,7 @@ chrome.storage.local.get(["claudeInstances", "claudeWindowId"]).then(async ({ cl
     await chrome.storage.local.set({ claudeInstances });
     await chrome.storage.local.remove("claudeWindowId");
   }
-});
+}).catch(() => { /* keep the empty map; the next assignment rewrites storage */ });
 chrome.storage.onChanged.addListener((changes) => {
   if ("claudeInstances" in changes) {
     claudeInstances = (changes.claudeInstances.newValue as Record<string, number>) ?? {};
@@ -48,6 +50,276 @@ function getWindowId(port: number): number | null {
 async function setWindowId(port: number, windowId: number): Promise<void> {
   claudeInstances[String(port)] = windowId;
   await chrome.storage.local.set({ claudeInstances });
+}
+
+// Tabs this session opened, plus the tab later actions should use.
+// currentTabId may point at a tab the session did not open when the caller
+// explicitly targeted it (switch_to_tab / close_tab by number, URL, or title).
+// Those tabs are not added to tabIds and are not put in the session's group,
+// so the user's own tabs stay ungrouped.
+type SessionRecord = {
+  tabIds: number[];
+  currentTabId: number | null;
+  groupId?: number;
+};
+
+let sessionTabs: Record<string, SessionRecord> = {};
+
+const sessionsReady = chrome.storage.local.get("sessionTabs").then(({ sessionTabs: stored }) => {
+  const raw = (stored as Record<string, SessionRecord> | undefined) ?? {};
+  const next: Record<string, SessionRecord> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!value || typeof value !== "object") continue;
+    next[key] = {
+      tabIds: Array.isArray(value.tabIds) ? value.tabIds.filter((id) => typeof id === "number") : [],
+      currentTabId: typeof value.currentTabId === "number" ? value.currentTabId : null,
+      groupId: typeof value.groupId === "number" ? value.groupId : undefined,
+    };
+  }
+  sessionTabs = next;
+}).catch(() => { /* empty ownership; closed tabs and new ones rebuild it */ });
+
+// This worker is the only writer. Applying our own storage echo would race
+// a newer in-memory update against the snapshot we just persisted.
+let sessionChain: Promise<void> = Promise.resolve();
+
+function mutateSessions(fn: () => void): Promise<void> {
+  const job = sessionChain.then(async () => {
+    await sessionsReady;
+    fn();
+    await chrome.storage.local.set({ sessionTabs });
+  });
+  sessionChain = job.then(() => {}, () => {});
+  return job;
+}
+
+function updateSession(port: number, fn: (record: SessionRecord) => void): Promise<void> {
+  return mutateSessions(() => {
+    const key = String(port);
+    if (!sessionTabs[key]) sessionTabs[key] = { tabIds: [], currentTabId: null };
+    fn(sessionTabs[key]);
+  });
+}
+
+function ownsTab(port: number, tabId: number): boolean {
+  return sessionTabs[String(port)]?.tabIds.includes(tabId) ?? false;
+}
+
+function sessionLabel(port: number): string {
+  return portMeta.get(port)?.label || `session ${port}`;
+}
+
+async function tabAlive(tabId: number): Promise<boolean> {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return !!tab?.id;
+  } catch {
+    return false;
+  }
+}
+
+async function sessionCurrentTab(port: number): Promise<chrome.tabs.Tab | null> {
+  await sessionsReady;
+  const id = sessionTabs[String(port)]?.currentTabId;
+  if (typeof id !== "number") return null;
+  try {
+    const tab = await chrome.tabs.get(id);
+    return tab?.id ? tab : null;
+  } catch {
+    return null;
+  }
+}
+
+async function refreshTab(tab: chrome.tabs.Tab): Promise<chrome.tabs.Tab> {
+  if (!tab.id) return tab;
+  try {
+    return await chrome.tabs.get(tab.id);
+  } catch {
+    return tab;
+  }
+}
+
+// One chain per window so two sessions never activate tabs at the same time.
+// Each activation reads the previous active tab and restores it; without the
+// chain, one's restore would land on the other's tab and the user's tab
+// would be left behind.
+const windowFocusChains = new Map<number, Promise<unknown>>();
+
+function withWindowFocus<T>(windowId: number, fn: () => Promise<T>): Promise<T> {
+  const prev = windowFocusChains.get(windowId) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  windowFocusChains.set(windowId, run);
+  void run.finally(() => {
+    if (windowFocusChains.get(windowId) === run) windowFocusChains.delete(windowId);
+  });
+  return run;
+}
+
+// Briefly put `tab` in front, run `fn`, then put back whatever was in front.
+// Only for an API that truly requires the tab to be the visible one.
+async function withTemporaryActivation<T>(tab: chrome.tabs.Tab, fn: () => Promise<T>): Promise<T> {
+  const windowId = tab.windowId;
+  const tabId = tab.id;
+  if (windowId === undefined || tabId === undefined) return fn();
+  return withWindowFocus(windowId, async () => {
+    const [prev] = await chrome.tabs.query({ active: true, windowId });
+    const already = prev?.id === tabId;
+    if (!already) await chrome.tabs.update(tabId, { active: true });
+    try {
+      return await fn();
+    } finally {
+      if (!already && prev?.id && prev.id !== tabId) {
+        await chrome.tabs.update(prev.id, { active: true }).catch(() => {});
+      }
+    }
+  });
+}
+
+const TAB_GROUP_COLORS: chrome.tabGroups.ColorEnum[] = [
+  "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange",
+];
+
+function pickGroupColor(port: number, used: Set<string>): chrome.tabGroups.ColorEnum {
+  const start = Math.abs(port) % TAB_GROUP_COLORS.length;
+  for (let i = 0; i < TAB_GROUP_COLORS.length; i++) {
+    const color = TAB_GROUP_COLORS[(start + i) % TAB_GROUP_COLORS.length];
+    if (!used.has(color)) return color;
+  }
+  return TAB_GROUP_COLORS[start];
+}
+
+async function groupRetitle(port: number): Promise<void> {
+  await sessionsReady;
+  const groupId = sessionTabs[String(port)]?.groupId;
+  if (groupId === undefined) return;
+  try {
+    await chrome.tabGroups.update(groupId, { title: sessionLabel(port) });
+  } catch { /* group already closed */ }
+}
+
+async function groupSessionTab(port: number, tabId: number): Promise<void> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return;
+  }
+  if (tab.windowId === undefined) return;
+  const title = sessionLabel(port);
+  let groupId = sessionTabs[String(port)]?.groupId;
+  if (groupId !== undefined) {
+    try {
+      await chrome.tabGroups.get(groupId);
+    } catch {
+      groupId = undefined;
+    }
+  }
+  try {
+    if (groupId === undefined) {
+      const existing = await chrome.tabGroups.query({ windowId: tab.windowId });
+      const used = new Set(existing.map((group) => group.color));
+      const color = pickGroupColor(port, used);
+      const created = await chrome.tabs.group({
+        tabIds: [tabId],
+        createProperties: { windowId: tab.windowId },
+      });
+      await chrome.tabGroups.update(created, { title, color });
+      await updateSession(port, (record) => { record.groupId = created; });
+    } else {
+      const existingGroup = groupId;
+      await chrome.tabs.group({ tabIds: [tabId], groupId: existingGroup });
+      await chrome.tabGroups.update(existingGroup, { title });
+    }
+  } catch {
+    // Permission not granted on this install yet, or the tab closed mid-call.
+  }
+}
+
+async function trackOwnedTab(port: number, tabId: number, makeCurrent: boolean): Promise<void> {
+  await updateSession(port, (record) => {
+    if (!record.tabIds.includes(tabId)) record.tabIds.push(tabId);
+    if (makeCurrent) record.currentTabId = tabId;
+  });
+  await groupSessionTab(port, tabId);
+}
+
+async function pointCurrentAt(port: number, tabId: number): Promise<void> {
+  await updateSession(port, (record) => { record.currentTabId = tabId; });
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void mutateSessions(() => {
+    for (const record of Object.values(sessionTabs)) {
+      record.tabIds = record.tabIds.filter((id) => id !== tabId);
+      if (record.currentTabId === tabId) record.currentTabId = null;
+    }
+  });
+});
+
+async function dropWindowAssignment(port: number): Promise<void> {
+  const key = String(port);
+  if (claudeInstances[key] !== undefined) {
+    delete claudeInstances[key];
+    await chrome.storage.local.set({ claudeInstances });
+  }
+  await mutateSessions(() => {
+    const record = sessionTabs[key];
+    if (!record) return;
+    record.tabIds = [];
+    record.currentTabId = null;
+    record.groupId = undefined;
+  });
+}
+
+async function pruneSession(port: number): Promise<void> {
+  await sessionsReady;
+  const record = sessionTabs[String(port)];
+  if (!record) return;
+  const live: number[] = [];
+  for (const id of record.tabIds) {
+    if (await tabAlive(id)) live.push(id);
+  }
+  let currentId = record.currentTabId;
+  if (currentId !== null && !(await tabAlive(currentId))) currentId = null;
+  if (live.length === record.tabIds.length && currentId === record.currentTabId) return;
+  await mutateSessions(() => {
+    const fresh = sessionTabs[String(port)];
+    if (!fresh) return;
+    fresh.tabIds = live;
+    fresh.currentTabId = currentId;
+  });
+}
+
+/**
+ * A new tab stays in the background whenever the tab already in front of
+ * this window is not one this session owns (another session's tab, or the
+ * user's). A session that already holds the front tab, including the only
+ * session in its own window, still opens in front unless `background` is set.
+ * That leaves a single session in its own window behaving as before.
+ */
+async function openOwnedTab(
+  port: number,
+  windowId: number,
+  url: string,
+  opts?: { background?: boolean },
+): Promise<chrome.tabs.Tab> {
+  const [front] = await chrome.tabs.query({ active: true, windowId });
+  const frontIsOurs = !!front?.id && ownsTab(port, front.id);
+  const active = frontIsOurs ? opts?.background !== true : false;
+  const tab = await chrome.tabs.create({ windowId, url, active });
+  if (!tab?.id) throw new Error("Failed to create a tab for this session.");
+  await trackOwnedTab(port, tab.id, true);
+  return tab;
+}
+
+// Serializes "this session has no window yet" so two sessions starting
+// together share the first window instead of each creating one.
+let claimChain: Promise<unknown> = Promise.resolve();
+
+function claimWindow<T>(fn: () => Promise<T>): Promise<T> {
+  const run = claimChain.then(fn, fn);
+  claimChain = run.then(() => {}, () => {});
+  return run;
 }
 
 // Pending click-watch callbacks keyed by requestId. Each entry tracks the
@@ -130,6 +402,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       for (const lp of livePorts) {
         portMeta.set(lp.port, { label: lp.label, host: lp.host });
       }
+      for (const lp of livePorts) {
+        void groupRetitle(lp.port);
+      }
       sendResponse({ ok: true });
       return true;
     }
@@ -168,8 +443,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             try {
               const wid = getWindowId(entry.port);
               if (!wid) { entry.cb({ type: "click_detected", target }); return; }
-              const [tab] = await chrome.tabs.query({ active: true, windowId: wid });
-              if (!tab?.id || !isScriptableUrl(tab.url)) {
+              const tab = await sessionCurrentTab(entry.port);
+              if (!tab?.id || tab.windowId !== wid || !isScriptableUrl(tab.url)) {
                 entry.cb({ type: "click_detected", target });
                 return;
               }
@@ -210,19 +485,21 @@ chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   const url = tab.url ?? "";
   recentNavigations.set(tabId, { url, time: Date.now() });
 
-  for (const [requestId, entry] of pendingClicks) {
-    // Resolve the pending click-watch only for navigations in the watching
-    // instance's assigned Chrome window. Skip unassigned ports entirely —
-    // we must never treat the user's currently-focused window as ours.
-    const wid = getWindowId(entry.port);
-    if (!wid) continue;
-    chrome.tabs.query({ active: true, windowId: wid }, ([activeTab]) => {
-      if (activeTab?.id === tabId) {
-        pendingClicks.delete(requestId);
-        entry.cb({ type: "navigation_complete", url });
-      }
-    });
-  }
+  // Resolve a click-watch only when the navigation is on a tab this session
+  // owns (or has explicitly adopted as current). The window's front tab may
+  // belong to the user or to another session.
+  void (async () => {
+    await sessionsReady;
+    for (const [requestId, entry] of [...pendingClicks]) {
+      const wid = getWindowId(entry.port);
+      if (!wid || tab.windowId !== wid) continue;
+      const record = sessionTabs[String(entry.port)];
+      const mine = record?.currentTabId === tabId || (record?.tabIds.includes(tabId) ?? false);
+      if (!mine || !pendingClicks.has(requestId)) continue;
+      pendingClicks.delete(requestId);
+      entry.cb({ type: "navigation_complete", url });
+    }
+  })();
 
   // Re-inject alert capture on every page load so dialogs never block
   if (isScriptableUrl(url)) {
@@ -414,6 +691,25 @@ async function withDebugger<T>(tabId: number, fn: () => Promise<T>): Promise<T> 
   }
 }
 
+// Screenshot the session's own tab. Page.captureScreenshot reads that tab's
+// surface, so the tab does not have to be the one in front of the window
+// (captureVisibleTab would photograph whichever tab is active).
+async function captureSessionPng(tabId: number): Promise<string> {
+  return withDebugger(tabId, async () => {
+    const dbg = chrome.debugger as unknown as {
+      sendCommand: (t: { tabId: number }, method: string, params?: object) => Promise<unknown>;
+    };
+    await dbg.sendCommand({ tabId }, "Page.enable").catch(() => {});
+    const result = await dbg.sendCommand({ tabId }, "Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+    });
+    const data = (result as { data?: string }).data;
+    if (!data) throw new Error("Page.captureScreenshot returned no image data");
+    return data;
+  });
+}
+
 /**
  * A window some other session is already assigned to and that still exists,
  * or null when there is none.
@@ -429,56 +725,81 @@ async function findSharedWindow(): Promise<number | null> {
   return null;
 }
 
-async function getActiveTab(port: number): Promise<chrome.tabs.Tab> {
+/**
+ * Window assigned to this session. Shares another session's window when
+ * one exists, otherwise opens a new window. Does not create an extra tab
+ * when joining a window that already has tabs.
+ */
+async function assignWindow(port: number): Promise<number> {
   let wid = getWindowId(port);
 
-  // If we have an assignment, validate the window still exists. If the user
-  // closed it since assignment, fall through to creating a fresh one.
   if (wid) {
-    const [tab] = await chrome.tabs.query({ active: true, windowId: wid });
-    if (tab?.id) return tab;
-    // Stale assignment — window was closed. Drop it and re-assign below.
-    wid = null;
+    let alive = false;
     try {
-      const { claudeInstances } = await chrome.storage.local.get("claudeInstances");
-      const instances = (claudeInstances as Record<string, number>) ?? {};
-      if (instances[String(port)] !== undefined) {
-        delete instances[String(port)];
-        await chrome.storage.local.set({ claudeInstances: instances });
-      }
-    } catch { /* best-effort cleanup */ }
-  }
-
-  // UNASSIGNED path, step 1: if another session already has a window the
-  // user chose ("Use this window"), share it. Every agent session would
-  // otherwise open a window of its own, and with several agents running
-  // the user's screen fills with windows. The new session gets a fresh
-  // tab of its own, so no existing tab is ever navigated away from.
-  const shared = await findSharedWindow();
-  if (shared !== null) {
-    const tab = await chrome.tabs.create({ windowId: shared, url: "about:blank", active: true });
-    if (tab?.id) {
-      await setWindowId(port, shared);
-      return tab;
+      const win = await chrome.windows.get(wid);
+      alive = win?.id !== undefined && win.type === "normal";
+    } catch { /* window closed */ }
+    if (!alive) {
+      await dropWindowAssignment(port);
+      wid = null;
     }
   }
+  if (wid) return wid;
 
-  // UNASSIGNED path, step 2: no window is assigned to any session, so do
-  // NOT touch the user's currently-focused window. Creating a brand-new
-  // window means chromeboost only ever operates on tabs it opened itself.
-  // Overwriting a user's existing tab (e.g. an open report, a live chat)
-  // would be destructive — they could lose work.
+  // Another session already has a window the user chose ("Use this window").
+  // Share it. Every agent session would otherwise open a window of its own,
+  // and with several agents running the user's screen fills with windows.
+  const shared = await findSharedWindow();
+  if (shared !== null) {
+    await setWindowId(port, shared);
+    return shared;
+  }
+
+  // No window is assigned to any session, so do not touch the user's
+  // currently-focused window. Creating a brand-new window means chromeboost
+  // only ever operates on tabs it opened itself.
   const win = await chrome.windows.create({ focused: true, url: "about:blank" });
   if (!win?.id) throw new Error("Failed to create a new Chrome window for this Claude Code instance.");
   await setWindowId(port, win.id);
 
-  // Poll briefly for the new window's active tab to be ready.
+  // The new window's only tab is in front. A single session in its own
+  // window is unchanged.
   for (let i = 0; i < 20; i++) {
     const [newTab] = await chrome.tabs.query({ active: true, windowId: win.id });
-    if (newTab?.id) return newTab;
+    if (newTab?.id) {
+      await trackOwnedTab(port, newTab.id, true);
+      return win.id;
+    }
     await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error("Created new Chrome window but its active tab never appeared.");
+}
+
+async function ensureAssignedWindow(port: number): Promise<number> {
+  await instancesReady;
+  await sessionsReady;
+  return claimWindow(() => assignWindow(port));
+}
+
+/**
+ * This session's current tab, never "whatever is in front of the window".
+ * The name is kept so every existing call site follows the session tab.
+ * If the current tab has gone, the next call opens a fresh tab in the
+ * session's window and does not adopt the active tab.
+ */
+async function getActiveTab(port: number): Promise<chrome.tabs.Tab> {
+  await instancesReady;
+  await sessionsReady;
+  return claimWindow(async () => {
+    const wid = await assignWindow(port);
+    await pruneSession(port);
+    const current = await sessionCurrentTab(port);
+    if (current?.id && current.windowId === wid) return current;
+    // Current tab is gone, or it moved to another window. Open a fresh tab.
+    // Adopting the active tab is how one session types into another session's
+    // tab, or into the tab the user is reading.
+    return openOwnedTab(port, wid, "about:blank");
+  });
 }
 
 /**
@@ -1667,6 +1988,38 @@ function isScriptableUrl(url: string | undefined): boolean {
   );
 }
 
+// chrome.scripting refuses data: URLs (and a few other pages) even when the
+// extension opened the tab. The debugger permission still reaches them.
+function pageAccessDenied(err: unknown): boolean {
+  const msg = String((err as { message?: string })?.message ?? err);
+  return /Cannot access|cannot be scripted|The extensions gallery/i.test(msg);
+}
+
+async function focusSelectorViaDebugger(tabId: number, selector: string, clearFirst: boolean): Promise<string> {
+  const expression = `(() => {
+    const target = document.querySelector(${JSON.stringify(selector)});
+    if (!target || !(target instanceof HTMLElement)) return "not-found";
+    target.focus();
+    if (${clearFirst ? "true" : "false"} && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+      target.value = "";
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    return "ok";
+  })()`;
+  return withDebugger(tabId, async () => {
+    const dbg = chrome.debugger as unknown as {
+      sendCommand: (t: { tabId: number }, method: string, params?: object) => Promise<unknown>;
+    };
+    const result = await dbg.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+    });
+    const value = (result as { result?: { value?: unknown } }).result?.value;
+    return typeof value === "string" ? value : "not-found";
+  });
+}
+
 /**
  * High-confidence anti-bot block-page detection. Runs a regex pass against
  * response HTML and returns a short human-readable label for the matched
@@ -1868,9 +2221,7 @@ const tabsWithInfoBox = new Set<number>();
 async function pushInstanceInfoIfNeeded(portOrTab: number | chrome.tabs.Tab, port: number) {
   let tab: chrome.tabs.Tab;
   if (typeof portOrTab === "number") {
-    const wid = getWindowId(port);
-    if (!wid) return;
-    const [t] = await chrome.tabs.query({ active: true, windowId: wid });
+    const t = await sessionCurrentTab(port);
     if (!t?.id) return;
     tab = t;
   } else {
@@ -1899,9 +2250,7 @@ async function handleMcpMessage(msg: {
     case "navigate": {
       // Navigation reloads the page, destroying any injected info box.
       // Clear the tracking so pushInstanceInfoIfNeeded re-injects after load.
-      const preNavTab = getWindowId(port)
-        ? (await chrome.tabs.query({ active: true, windowId: getWindowId(port)! }))[0]
-        : null;
+      const preNavTab = await sessionCurrentTab(port);
       if (preNavTab?.id) tabsWithInfoBox.delete(preNavTab.id);
 
       let targetTab: chrome.tabs.Tab;
@@ -1931,14 +2280,16 @@ async function handleMcpMessage(msg: {
         // Ensure an assignment exists BEFORE creating the tab — otherwise
         // chrome.tabs.create with no windowId drops the tab into whatever
         // window Chrome considers "current" (the user's active window).
-        await getActiveTab(port);
-        const wid = getWindowId(port)!;
+        // Do not mint a blank current tab first; this new tab is the current one.
+        const wid = await ensureAssignedWindow(port);
         // background:true creates the tab without focus-switching, so a
         // partially-filled form on the current tab keeps focus and doesn't
-        // trigger the page's blur/auto-save behavior.
-        targetTab = await chrome.tabs.create({ url: targetUrl, active: !background, windowId: wid });
+        // trigger the page's blur/auto-save behavior. openOwnedTab also
+        // keeps the tab in the background when the front tab is not ours.
+        targetTab = await openOwnedTab(port, wid, targetUrl, { background });
       } else {
-        // Reuse active tab. When the current page is already on the same origin,
+        // Reuse this session's current tab, never a tab it does not own.
+        // When the current page is already on the same origin,
         // navigate via in-page location.href so sec-fetch-site is "same-origin"
         // instead of "cross-site" — some sites serve a mobile / blocked SSR
         // response when hit with cross-site direct navigation.
@@ -2130,7 +2481,10 @@ async function handleMcpMessage(msg: {
       await getActiveTab(port);
       const wid = getWindowId(port)!;
       const allTabs = await chrome.tabs.query({ windowId: wid });
-      // Match by 1-based index, URL substring, or title substring
+      // Match by 1-based index, URL substring, or title substring.
+      // An explicit match may name a tab this session does not own: the user
+      // may ask the agent to use their tab. That tab becomes current, but it
+      // is not added to the owned set and is not grouped.
       const byIndex = parseInt(query, 10);
       let target: chrome.tabs.Tab | undefined;
       if (!isNaN(byIndex)) {
@@ -2146,7 +2500,15 @@ async function handleMcpMessage(msg: {
         const list = allTabs.map((t, i) => `${i + 1}. ${t.title} — ${t.url}`).join("\n");
         throw new Error(`No tab matching "${msg.query}". Open tabs:\n${list}`);
       }
-      await chrome.tabs.update(target.id, { active: true });
+      await pointCurrentAt(port, target.id);
+      // Only bring the tab forward when this session already holds the front
+      // tab. Stealing focus from the user or from another session is what
+      // shared-window sessions must not do. A single session in its own
+      // window already holds the front tab, so it still switches visibly.
+      const [front] = await chrome.tabs.query({ active: true, windowId: wid });
+      if (front?.id && ownsTab(port, front.id)) {
+        await chrome.tabs.update(target.id, { active: true });
+      }
       // Re-read post-update so the response carries the actual landed URL
       // and title — useful when the agent wants to verify it switched to
       // the intended tab without a separate list_tabs round trip.
@@ -2166,11 +2528,15 @@ async function handleMcpMessage(msg: {
       await getActiveTab(port);
       const wid = getWindowId(port)!;
       const allTabs = await chrome.tabs.query({ windowId: wid });
+      const ownedIds = new Set(sessionTabs[String(port)]?.tabIds ?? []);
+      const currentId = sessionTabs[String(port)]?.currentTabId ?? null;
       const tabs = allTabs.map((t, i) => ({
         index: i + 1,
         title: t.title ?? "",
         url: t.url ?? "",
         active: t.active ?? false,
+        owned: t.id !== undefined && ownedIds.has(t.id),
+        current: t.id !== undefined && t.id === currentId,
       }));
       return { type: "tabs_response", tabs };
     }
@@ -2183,8 +2549,10 @@ async function handleMcpMessage(msg: {
 
       let target: chrome.tabs.Tab | undefined;
       if (query === undefined) {
-        // No query: close the active tab.
-        target = allTabs.find(t => t.active);
+        // No query: close this session's current tab, not whichever tab is
+        // in front of the window.
+        const currentId = sessionTabs[String(port)]?.currentTabId;
+        target = allTabs.find((t) => t.id === currentId);
       } else {
         const lower = query.toLowerCase();
         const byIndex = parseInt(query, 10);
@@ -2223,24 +2591,29 @@ async function handleMcpMessage(msg: {
       const keepQuery = msg.keep_query as string | undefined;
       const keepLower = keepQuery?.toLowerCase();
 
-      // Determine which tabs to keep. Either matches keep_query, or active when no query.
+      // Only this session's own tabs are eligible. The user's tabs and other
+      // sessions' tabs are left alone even when they share the window.
+      const ownedIds = new Set(sessionTabs[String(port)]?.tabIds ?? []);
+      const currentId = sessionTabs[String(port)]?.currentTabId ?? null;
       const kept: chrome.tabs.Tab[] = [];
       const toClose: chrome.tabs.Tab[] = [];
       for (const t of allTabs) {
+        if (t.id === undefined || !ownedIds.has(t.id)) continue;
         const matchesKeep = keepLower
           ? (t.url ?? "").toLowerCase().includes(keepLower) || (t.title ?? "").toLowerCase().includes(keepLower)
-          : !!t.active;
+          : t.id === currentId;
         if (matchesKeep) kept.push(t);
         else toClose.push(t);
       }
 
-      // Refuse to close ALL tabs — Chrome will close the window. Keep the
-      // active tab as a safety floor.
+      // Refuse to close every tab this session owns. Keep its current tab,
+      // or the first owned tab when current is already gone.
       if (kept.length === 0) {
-        const active = allTabs.find(t => t.active);
-        if (active) {
-          kept.push(active);
-          const idx = toClose.indexOf(active);
+        const floor = allTabs.find((t) => t.id === currentId && t.id !== undefined && ownedIds.has(t.id))
+          ?? allTabs.find((t) => t.id !== undefined && ownedIds.has(t.id));
+        if (floor) {
+          kept.push(floor);
+          const idx = toClose.indexOf(floor);
           if (idx >= 0) toClose.splice(idx, 1);
         }
       }
@@ -2303,63 +2676,39 @@ async function handleMcpMessage(msg: {
       }
 
       // Fullscreen on the page (typically a video player or an iframe that
-      // requested fullscreen) breaks chrome.tabs.captureVisibleTab — the
-      // request hangs and the 30s WS timeout fires before any image lands.
+      // requested fullscreen) can hang a tab capture until the WS timeout.
       // Fail fast with the recovery hint so the caller doesn't burn the
       // whole budget on retries that can't succeed.
       if (inFullscreen && msg.allow_fullscreen !== true) {
         throw new Error(
-          `take_screenshot refused: page is in fullscreen mode (captureVisibleTab hangs there). ` +
+          `take_screenshot refused: page is in fullscreen mode (tab capture hangs there). ` +
           `Exit fullscreen first via execute_script("document.exitFullscreen()") or by highlighting + wait_for_click on an exit-fullscreen control. ` +
           `If you really need the screenshot in fullscreen, retry with allow_fullscreen: true (it usually times out).`
         );
       }
 
-      // captureVisibleTab + bitmap readback both flake intermittently on
-      // heavy SPAs (the user reports "Request timed out" and "image readback
-      // failed" mid-session, sometimes recovering after minutes). Retry with
-      // exponential backoff before giving up; on terminal failure, attempt a
-      // CDP Page.captureScreenshot fallback if the debugger is already
-      // attached (no extra attach permission prompt).
+      // CDP Page.captureScreenshot on this session's tab. It does not need
+      // the tab to be in front, which is what lets two sessions capture at
+      // once without stealing the user's tab. Bitmap readback still flakes
+      // on heavy SPAs, so retry with the same short backoff as before.
       //
-      // Per-attempt timeout dropped from 10s to 5s and backoff tightened from
-      // [0,500,1500] to [0,400,1000]ms so the total worst case is ~17s — well
-      // under the 30s WS cap, leaves margin for unexpected slowness.
-      async function captureOnce(): Promise<{ dataUrl: string; via: "visibleTab" | "cdp" }> {
-        return new Promise(async (resolve, reject) => {
-          const wsTimer = setTimeout(() => reject(new Error("captureVisibleTab timed out after 5000ms")), 5_000);
-          try {
-            const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: "png" });
-            clearTimeout(wsTimer);
-            if (!dataUrl) {
-              reject(new Error("captureVisibleTab returned empty data URL"));
-              return;
-            }
-            resolve({ dataUrl, via: "visibleTab" });
-          } catch (err) {
-            clearTimeout(wsTimer);
-            reject(err);
-          }
-        });
-      }
-
-      async function captureViaCdp(): Promise<{ dataUrl: string; via: "cdp" } | null> {
-        try {
-          const targets = await new Promise<chrome.debugger.TargetInfo[]>((resolve) =>
-            chrome.debugger.getTargets((t) => resolve(t))
+      // Per-attempt timeout is 5s and backoff is [0,400,1000]ms so the worst
+      // case stays well under the 30s WS cap. If every attempt comes back
+      // empty, one last capture briefly activates the tab (restoring the
+      // previous active tab afterwards) so a background tab that has not
+      // painted yet still has a surface. That moment is serialized per window.
+      async function captureOnce(activate: boolean): Promise<{ dataUrl: string; via: "cdp" }> {
+        const shot = activate
+          ? withTemporaryActivation(tab, () => captureSessionPng(tab.id!))
+          : captureSessionPng(tab.id!);
+        const data = await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("Page.captureScreenshot timed out after 5000ms")), 5_000);
+          shot.then(
+            (value) => { clearTimeout(timer); resolve(value); },
+            (err) => { clearTimeout(timer); reject(err); },
           );
-          const attached = targets.some((t) => t.tabId === tab.id && t.attached);
-          if (!attached) return null;
-          const dbg = chrome.debugger as unknown as {
-            sendCommand: (t: { tabId: number }, method: string, params?: object) => Promise<unknown>;
-          };
-          const result = await dbg.sendCommand({ tabId: tab.id! }, "Page.captureScreenshot", { format: "png" });
-          const data = (result as { data?: string }).data;
-          if (!data) return null;
-          return { dataUrl: `data:image/png;base64,${data}`, via: "cdp" };
-        } catch {
-          return null;
-        }
+        });
+        return { dataUrl: `data:image/png;base64,${data}`, via: "cdp" };
       }
 
       // Hide the instance info box so it doesn't appear in the captured image.
@@ -2370,13 +2719,13 @@ async function handleMcpMessage(msg: {
         } catch { /* ignore */ }
       }
 
-      let capture: { dataUrl: string; via: "visibleTab" | "cdp" } | null = null;
+      let capture: { dataUrl: string; via: "cdp" } | null = null;
       let lastErr: Error | null = null;
       const backoffMs = [0, 400, 1000];
       for (const wait of backoffMs) {
         if (wait > 0) await new Promise((r) => setTimeout(r, wait));
         try {
-          capture = await captureOnce();
+          capture = await captureOnce(false);
           break;
         } catch (e) {
           lastErr = e instanceof Error ? e : new Error(String(e));
@@ -2384,16 +2733,16 @@ async function handleMcpMessage(msg: {
       }
 
       if (!capture) {
-        // Final attempt: CDP fallback. Only succeeds when the debugger is
-        // already attached (chromeboost's CDP click path attaches it on
-        // demand); a cold-start without prior CDP usage will return null and
-        // fall through to the error message.
-        capture = await captureViaCdp();
+        try {
+          capture = await captureOnce(true);
+        } catch (e) {
+          lastErr = e instanceof Error ? e : new Error(String(e));
+        }
       }
 
       if (!capture) {
         const reason = lastErr ? lastErr.message : "unknown capture error";
-        throw new Error(`take_screenshot failed: ${reason}. Tried captureVisibleTab 3× with backoff and CDP fallback. This is usually transient on heavy SPAs — retry after a few seconds, or use get_page_text to read content via DOM instead.`);
+        throw new Error(`take_screenshot failed: ${reason}. Tried Page.captureScreenshot 3× with backoff, then once after a brief activation. This is usually transient on heavy SPAs — retry after a few seconds, or use get_page_text to read content via DOM instead.`);
       }
 
       let imgBlob: Blob;
@@ -2555,14 +2904,11 @@ async function handleMcpMessage(msg: {
 
         // Race condition guard: if the user clicked a link and the page finished
         // loading before this handler ran, onUpdated already fired with no pending
-        // clicks. Check recentNavigations and resolve immediately if so.
-        // Skip entirely for unassigned ports — we must not treat the user's
-        // currently-focused window as ours.
-        const widWatch = getWindowId(port);
-        if (!widWatch) return;
-        chrome.tabs.query({ active: true, windowId: widWatch }, ([activeTab]) => {
-          if (!activeTab?.id) return;
-          const nav = recentNavigations.get(activeTab.id);
+        // clicks. Check recentNavigations on this session's tab and resolve
+        // immediately if so. Never the window's front tab.
+        void sessionCurrentTab(port).then((current) => {
+          if (!current?.id) return;
+          const nav = recentNavigations.get(current.id);
           if (nav && Date.now() - nav.time < 5000) {
             finish({ type: "navigation_complete", url: nav.url });
           }
@@ -2901,7 +3247,14 @@ async function handleMcpMessage(msg: {
         }
       } catch (e) {
         const errStr = String(e);
-        if (errStr.includes("EvalError") || errStr.includes("Content Security Policy") || errStr.includes("unsafe-eval")) {
+        if (
+          errStr.includes("EvalError") ||
+          errStr.includes("Content Security Policy") ||
+          errStr.includes("unsafe-eval") ||
+          pageAccessDenied(e)
+        ) {
+          // data: pages (and other URLs chrome.scripting refuses) take the
+          // same CDP Runtime.evaluate path as a CSP-blocked eval.
           cspBlocked = true;
         } else if (
           /Frame with ID \d+ was removed/i.test(errStr)
@@ -3098,7 +3451,7 @@ async function handleMcpMessage(msg: {
         }).catch((e) => ({ success: false, message: String(e), fired: false })) as {
           success: boolean; message: string; fired: boolean; component?: string; label?: string;
         };
-        const [postTabF] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+        const postTabF = await refreshTab(tab);
         const afterUrlF = postTabF?.url ?? before_url;
         return {
           type: "click_element_response",
@@ -3413,7 +3766,7 @@ async function handleMcpMessage(msg: {
           }
         }
         if (!result.success) {
-          const [postFailTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+          const postFailTab = await refreshTab(tab);
           const after_url = postFailTab?.url ?? before_url;
           return { type: "click_element_response", success: false, message: result.message, before_url, after_url, navigated: after_url !== before_url };
         }
@@ -3890,7 +4243,7 @@ async function handleMcpMessage(msg: {
         let sawInFlight = false;
         while (Date.now() < deadline) {
           // Pull the current tab state each iteration (URL may change after navigation).
-          const [currentTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+          const currentTab = await refreshTab(tab);
           const currentUrl = currentTab?.url ?? "";
 
           if (untilUrlChanges && currentUrl && currentUrl !== before_url) {
@@ -4085,7 +4438,7 @@ async function handleMcpMessage(msg: {
         // X submit without needing a specific until_* destination.
         const start = Date.now();
         while (Date.now() - start < 4000) {
-          const [t] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+          const t = await refreshTab(tab);
           const url = t?.url ?? "";
           if (url && url !== before_url) {
             untilResult = { ok: true, reason: `URL changed to ${url}` };
@@ -4155,7 +4508,7 @@ async function handleMcpMessage(msg: {
       // A click "Assessment" link on Canvas that bounces to the course home
       // returns success today with no indication anything went wrong — the
       // before/after URL pair makes that visible.
-      const [postTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+      const postTab = await refreshTab(tab);
       const after_url = postTab?.url ?? navigationResult ?? before_url;
       const navigated = after_url !== before_url;
 
@@ -4401,7 +4754,7 @@ async function handleMcpMessage(msg: {
           };
         }
         await new Promise((r) => setTimeout(r, 250));
-        const [pt] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+        const pt = await refreshTab(tab);
         const au = pt?.url ?? before_url;
         return {
           type: "click_at_coordinates_response",
@@ -4433,7 +4786,7 @@ async function handleMcpMessage(msg: {
       // clicks frequently target cross-origin iframes whose state changes
       // are invisible to the parent.
       await new Promise((r) => setTimeout(r, 250));
-      const [postTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+      const postTab = await refreshTab(tab);
       const after_url = postTab?.url ?? before_url;
       const hitNote = hit
         ? ` on <${hit.tag}> ${hit.selector}${hit.text ? ` "${hit.text.slice(0, 40)}"` : ""}`
@@ -4533,7 +4886,7 @@ async function handleMcpMessage(msg: {
         return { type: "drag_response", requestId: msg.requestId, success: false, message: `drag failed: ${(e as Error).message}` };
       }
       await new Promise((r) => setTimeout(r, 250));
-      const [postTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId! });
+      const postTab = await refreshTab(tab);
       const after_url = postTab?.url ?? before_url;
       return {
         type: "drag_response",
@@ -4715,12 +5068,34 @@ async function handleMcpMessage(msg: {
             } catch { /* best-effort; typing will still happen */ }
           }
         } catch (e) {
-          return {
-            type: "action_done",
-            requestId: msg.requestId,
-            success: false,
-            message: `Error focusing into_selector "${intoSelector}": ${(e as Error).message}`,
-          };
+          if (pageAccessDenied(e)) {
+            try {
+              const focused = await focusSelectorViaDebugger(tabId, intoSelector, clearFirst);
+              intoSelectorOk = focused === "ok";
+              if (!intoSelectorOk) {
+                return {
+                  type: "action_done",
+                  requestId: msg.requestId,
+                  success: false,
+                  message: `into_selector "${intoSelector}" did not resolve to a focusable element (${focused}). Either the selector is wrong, the element is detached, or it lives in a cross-origin iframe.`,
+                };
+              }
+            } catch (err2) {
+              return {
+                type: "action_done",
+                requestId: msg.requestId,
+                success: false,
+                message: `Error focusing into_selector "${intoSelector}": ${(err2 as Error).message}`,
+              };
+            }
+          } else {
+            return {
+              type: "action_done",
+              requestId: msg.requestId,
+              success: false,
+              message: `Error focusing into_selector "${intoSelector}": ${(e as Error).message}`,
+            };
+          }
         }
       }
 
@@ -5433,7 +5808,11 @@ async function handleMcpMessage(msg: {
       if (useNewTab) {
         await getActiveTab(port); // ensure window assigned
         const wid = getWindowId(port)!;
-        const newTab = await chrome.tabs.create({ url: "about:blank", active: false, windowId: wid });
+        const previousId = sessionTabs[String(port)]?.currentTabId ?? null;
+        const newTab = await openOwnedTab(port, wid, "about:blank", { background: true });
+        // This tab is temporary. Put current back so header inspection does
+        // not retarget later actions. The tab stays owned until closed below.
+        if (previousId !== null && previousId !== newTab.id) await pointCurrentAt(port, previousId);
         if (!newTab.id) {
           throw new Error("Could not open a background tab for inspect_request_headers.");
         }

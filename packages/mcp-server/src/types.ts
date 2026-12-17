@@ -361,7 +361,7 @@ export type ClientMessage =
       oauthIndicators?: string[];
     }
   | { type: "save_state_response"; requestId: string; state: PageFieldState[] }
-  | { type: "tabs_response"; requestId: string; tabs: Array<{ index: number; title: string; url: string; active: boolean }> }
+  | { type: "tabs_response"; requestId: string; tabs: Array<{ index: number; title: string; url: string; active: boolean; owned?: boolean; current?: boolean }> }
   | { type: "switch_to_tab_response"; requestId: string; success: boolean; message: string; url?: string; title?: string }
   | { type: "fill_form_response"; requestId: string; results: Array<{ label: string; success: boolean; message: string; matched?: string }>; succeeded: number; total: number }
   | {

@@ -117,9 +117,12 @@ async function main() {
 
       try {
         const response = await bridge.request({ type: "list_tabs" }, 3000);
-        const tabs = (response as { tabs: Array<{ index: number; title: string; url: string; active: boolean }> }).tabs;
+        const tabs = (response as { tabs: Array<{ index: number; title: string; url: string; active: boolean; owned?: boolean; current?: boolean }> }).tabs;
         const active = tabs.find((t) => t.active);
-        const tabList = tabs.map((t) => `${t.index}. ${t.active ? "[active] " : ""}${t.title} — ${t.url}`).join("\n");
+        const tabList = tabs.map((t) => {
+          const marks = [t.active ? "[active]" : "", t.owned ? "[session]" : "", t.current ? "[current]" : ""].filter(Boolean).join(" ");
+          return `${t.index}. ${marks ? marks + " " : ""}${t.title} — ${t.url}`;
+        }).join("\n");
         return {
           messages: [{
             role: "user",

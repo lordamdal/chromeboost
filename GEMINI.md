@@ -254,7 +254,8 @@ References live alongside this skill at `references/<topic>.md`:
   bypassing stale-state validation handlers, React fiber walking.
 - **`references/multi-tab.md`** — Multi-tab workflows, `open_page(new_tab=
   true)`, `tab_query` to target a tab without focus-switching, parallel
-  background flows, stuck-spinner detection.
+  background flows, stuck-spinner detection. When several sessions share
+  one window, act on the tab marked `[current]`, not `[active]`.
 - **`references/errors.md`** — Recovery patterns: `silently_rejected`,
   `phase_timed_out`, `stuck_spinner`, "Frame removed", "Another debugger
   attached", debugging the wrong field match, what to retry vs. when to
