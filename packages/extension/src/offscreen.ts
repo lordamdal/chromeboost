@@ -80,7 +80,7 @@ identityReady.then(() => {
 
 function connect(conn: Conn) {
   try {
-    conn.ws = new WebSocket(`ws://localhost:${conn.port}`);
+    conn.ws = new WebSocket(`ws://127.0.0.1:${conn.port}`);
   } catch {
     scheduleReconnect(conn);
     return;

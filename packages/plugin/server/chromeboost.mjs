@@ -24889,6 +24889,11 @@ function flushUsage() {
 var WS_PORT_BASE = 7970;
 var WS_PORT_MAX = 9069;
 var REQUEST_TIMEOUT_MS = 3e4;
+var WS_HOST = "127.0.0.1";
+var EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/i;
+function isExtensionOrigin(origin) {
+  return typeof origin === "string" && EXTENSION_ORIGIN_RE.test(origin);
+}
 var nextAutoId = 1;
 var WsBridge = class {
   wss;
@@ -24933,7 +24938,17 @@ var WsBridge = class {
       );
       return;
     }
-    const wss = new import_websocket_server.default({ port: tryPort });
+    const wss = new import_websocket_server.default({
+      host: WS_HOST,
+      port: tryPort,
+      verifyClient: (info) => {
+        if (isExtensionOrigin(info.origin)) return true;
+        console.error(
+          `[chromeboost] Rejected WS client from origin=${info.origin ?? "(none)"} (only chrome-extension:// clients are allowed)`
+        );
+        return false;
+      }
+    });
     wss.on("error", (err) => {
       if (err.code === "EADDRINUSE") {
         console.error(`[chromeboost] Port ${tryPort} in use, trying ${tryPort + 1}...`);

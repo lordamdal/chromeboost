@@ -8,6 +8,12 @@ type ServerMessagePayload = DistributiveOmit<ServerMessage, "requestId">;
 const WS_PORT_BASE = 7970;
 const WS_PORT_MAX = 9069;
 const REQUEST_TIMEOUT_MS = 30_000;
+const WS_HOST = "127.0.0.1";
+const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/i;
+
+function isExtensionOrigin(origin: string | undefined): boolean {
+  return typeof origin === "string" && EXTENSION_ORIGIN_RE.test(origin);
+}
 
 type PendingRequest = {
   resolve: (value: ClientMessage) => void;
@@ -85,7 +91,18 @@ export class WsBridge {
       return;
     }
 
-    const wss = new WebSocketServer({ port: tryPort });
+    const wss = new WebSocketServer({
+      host: WS_HOST,
+      port: tryPort,
+      verifyClient: (info) => {
+        if (isExtensionOrigin(info.origin)) return true;
+        console.error(
+          `[chromeboost] Rejected WS client from origin=${info.origin ?? "(none)"} ` +
+            `(only chrome-extension:// clients are allowed)`
+        );
+        return false;
+      },
+    });
 
     wss.on("error", (err: Error & { code?: string }) => {
       if (err.code === "EADDRINUSE") {
