@@ -71,21 +71,41 @@ Use for:
 Same query syntax as `switch_to_tab`: numeric index, URL substring, or
 title substring.
 
-## Long-lived loops — verify active tab on each iteration
+## Shared window, per-session tabs
 
-Active tab can drift mid-session (user navigates manually while AFK,
-another tab steals focus). At the start of every loop iteration:
+Several agent sessions may share one Chrome window. Each session owns
+the tabs it opened. `list_tabs` marks them:
+
+- `[active]` is the tab in front of the window. That is often the
+  user's tab, or another session's tab. Do not treat it as yours.
+- `[session]` is a tab this session opened.
+- `[current]` is the tab later actions (`open_page`, `type_text`,
+  `click_element`, `take_screenshot`) will use.
+
+`open_page` without `new_tab` navigates `[current]`. It does not
+navigate a tab this session does not own. `switch_to_tab` and
+`close_tab` with no explicit target also stay on this session's tabs.
+Pass a tab number, URL, or title when the user asked you to use their
+tab. New tabs stay in the background when the front tab is not yours,
+so the user's tab stays put. Each session's tabs sit in their own tab
+group, titled with the session label. The user's tabs are not grouped.
+
+## Long-lived loops — verify this session's tab on each iteration
+
+The window's front tab can change while you work, and that no longer
+moves your session. Check `[current]`, not `[active]`:
 
 ```
 const tabs = list_tabs()
-const active = tabs.find(t => t.active)
-if (!active.url.includes("expected-domain")) {
+const current = tabs.find(t => t.current)
+if (!current.url.includes("expected-domain")) {
   switch_to_tab(query="expected-domain")
 }
 ```
 
-Without this guard, scripts run on the wrong tab and fail with
-confusing "undefined" errors that look like page bugs.
+Without this guard, a session whose current tab was closed opens a
+fresh tab on its next action. That fresh tab is blank until you
+navigate it.
 
 ## Save state before navigating away
 

@@ -25335,7 +25335,7 @@ function isBlockedUrl(rawUrl) {
 function registerBrowserTools(server, bridge, flowStore) {
   server.tool(
     "open_page",
-    `Navigate to a URL. By default reuses the active tab. Set new_tab=true to open alongside the current tab without losing it. After navigating, call get_page_text to read the page \u2014 do NOT take a screenshot.
+    `Navigate to a URL. By default navigates this session's current tab, never a tab the session does not own. Set new_tab=true to open alongside it without losing it. After navigating, call get_page_text to read the page \u2014 do NOT take a screenshot.
 
 Set background=true (only with new_tab=true) to open the new tab WITHOUT switching focus to it. Use this when the current tab has a partially-filled form whose page auto-saves on focus loss (e.g. eBay seller listings) \u2014 switching away would trigger the auto-save and corrupt the in-progress draft.
 
@@ -25388,7 +25388,7 @@ After tabs.onUpdated fires status=complete, chromeboost also runs a 6s settle ch
   );
   server.tool(
     "switch_to_tab",
-    `Switch the active tab to a different open tab. Use this after open_page(new_tab=true) to switch back to the original tab, or to jump between tabs.
+    `Make a different open tab this session's current tab. Use this after open_page(new_tab=true) to switch back to the original tab, or to jump between tabs. When several sessions share a window, this does not steal the front tab from the user or from another session. An explicit number, URL, or title may name the user's own tab.
 Accepts: a tab number (1-based), a URL substring, or a title substring.
 Pass it as either \`tab\` (mirrors the verb in the tool name \u2014 natural when targeting by index) or \`query\` (clearer when matching by URL/title substring). Both work identically.
 Examples: switch_to_tab({tab: 1}) for the first tab, switch_to_tab({tab: "form"}) or switch_to_tab({query: "form"}) for a tab whose URL or title contains "form".`,
@@ -25416,13 +25416,16 @@ Examples: switch_to_tab({tab: 1}) for the first tab, switch_to_tab({tab: "form"}
   );
   server.tool(
     "list_tabs",
-    "List all open tabs in the current window with their index, title, and URL. Use this before switch_to_tab if you're not sure which tab to switch to.",
+    "List all open tabs in the session's window with their index, title, and URL. [active] is the tab in front of the window (often the user's). [session] is a tab this session owns. [current] is the tab later actions will use. Use this before switch_to_tab if you're not sure which tab to switch to.",
     {},
     async () => {
       const response = await bridge.request({ type: "list_tabs" });
       if (response.type !== "tabs_response") throw new Error("Unexpected response");
       const tabs = response.tabs;
-      const lines = tabs.map((t) => `${t.index}. ${t.active ? "[active] " : ""}${t.title} \u2014 ${t.url}`);
+      const lines = tabs.map((t) => {
+        const marks = [t.active ? "[active]" : "", t.owned ? "[session]" : "", t.current ? "[current]" : ""].filter(Boolean).join(" ");
+        return `${t.index}. ${marks ? marks + " " : ""}${t.title} \u2014 ${t.url}`;
+      });
       return {
         content: [{ type: "text", text: `Open tabs:
 ${lines.join("\n")}` }]
@@ -25431,9 +25434,9 @@ ${lines.join("\n")}` }]
   );
   server.tool(
     "close_tab",
-    `Close a tab by number, URL substring, or title substring. Mirrors switch_to_tab's matcher. Defaults to closing the ACTIVE tab when no query is given. Use this to clean up the tab pile after a multi-step workflow.`,
+    `Close a tab by number, URL substring, or title substring. Mirrors switch_to_tab's matcher. Defaults to closing this session's current tab when no query is given. A tab this session does not own is closed only when the query names it. Use this to clean up the tab pile after a multi-step workflow.`,
     {
-      query: external_exports.union([external_exports.string(), external_exports.number()]).optional().describe("Tab number (1-based), URL substring, or title substring. Omit to close the active tab.")
+      query: external_exports.union([external_exports.string(), external_exports.number()]).optional().describe("Tab number (1-based), URL substring, or title substring. Omit to close this session's current tab.")
     },
     async ({ query }) => {
       const raw = query === void 0 || query === null || query === "" ? void 0 : String(query);
@@ -25449,9 +25452,9 @@ ${closedList}` }]
   );
   server.tool(
     "close_other_tabs",
-    `Close every tab in the current window EXCEPT the active one (or any tab matching keep_query). Use at the end of a session to tidy up; do NOT use mid-flow if you may need to return to one of the closed tabs.`,
+    `Close this session's own tabs EXCEPT its current one (or any of its tabs matching keep_query). Tabs the user or another session owns are left alone. Use at the end of a session to tidy up; do NOT use mid-flow if you may need to return to one of the closed tabs.`,
     {
-      keep_query: external_exports.string().optional().describe("URL substring or title substring. Tabs matching this are KEPT; all others are closed. When omitted, only the active tab is kept.")
+      keep_query: external_exports.string().optional().describe("URL substring or title substring. This session's tabs matching this are KEPT; its other tabs are closed. Tabs it does not own are never closed. When omitted, only this session's current tab is kept.")
     },
     async ({ keep_query }) => {
       const response = await bridge.request({ type: "close_other_tabs", keep_query });
@@ -25468,14 +25471,14 @@ ${keptList}` }]
   );
   server.tool(
     "take_screenshot",
-    `Capture a screenshot of the active tab. By default the image is returned to the agent inline UNLESS it exceeds ~500KB base64, in which case it's saved to a temp file and the path is returned instead (preserves the agent's context window). Set inline="always" to force inline regardless of size, or inline="never" to always write to a file. Set save_to or copy_to_clipboard to also share the image with the user. Reserved for cases where DOM lookup has already failed \u2014 use get_page_text and find_text for reading content.
+    `Capture a screenshot of this session's current tab, even when that tab is not in front. By default the image is returned to the agent inline UNLESS it exceeds ~500KB base64, in which case it's saved to a temp file and the path is returned instead (preserves the agent's context window). Set inline="always" to force inline regardless of size, or inline="never" to always write to a file. Set save_to or copy_to_clipboard to also share the image with the user. Reserved for cases where DOM lookup has already failed \u2014 use get_page_text and find_text for reading content.
 
-Refuses fast on pages that are in fullscreen mode (captureVisibleTab hangs there). Exit fullscreen first with execute_script("document.exitFullscreen()") or pass allow_fullscreen: true if you really must try anyway.`,
+Refuses fast on pages that are in fullscreen mode (tab capture hangs there). Exit fullscreen first with execute_script("document.exitFullscreen()") or pass allow_fullscreen: true if you really must try anyway.`,
     {
       copy_to_clipboard: external_exports.boolean().optional().describe("Copy the PNG to the system clipboard (macOS only). Default false."),
       save_to: external_exports.enum(["downloads", "cwd", "none"]).optional().describe(`Save the PNG to disk: "downloads" (~/Downloads), "cwd" (the agent's working directory), or "none" (default \u2014 image returned only to the agent, no disk artifact).`),
       inline: external_exports.enum(["auto", "always", "never"]).optional().describe('Whether to return the image base64 inline to the agent. "auto" (default): inline if under 500KB base64, otherwise write to a temp file and return the path. "always": inline regardless of size \u2014 large images may exceed the MCP token ceiling. "never": always return the path, never inline.'),
-      allow_fullscreen: external_exports.boolean().optional().describe("Bypass the fullscreen fast-fail. Default false. captureVisibleTab usually hangs in fullscreen mode and the request times out \u2014 set this only when you've confirmed the page can produce a screenshot in fullscreen.")
+      allow_fullscreen: external_exports.boolean().optional().describe("Bypass the fullscreen fast-fail. Default false. Tab capture usually hangs in fullscreen mode and the request times out \u2014 set this only when you've confirmed the page can produce a screenshot in fullscreen.")
     },
     async ({ copy_to_clipboard = false, save_to = "none", inline = "auto", allow_fullscreen }) => {
       const sharing = copy_to_clipboard || save_to !== "none";
@@ -25749,7 +25752,7 @@ When the page navigates mid-script, the response carries \`navigated: true\` and
       code: external_exports.string().describe(
         "JavaScript expression or multi-statement script to evaluate in the page. Top-level `return` is supported."
       ),
-      tab_query: external_exports.string().optional().describe("Run against a specific tab without changing focus. Same syntax as switch_to_tab: numeric index, URL substring, or title substring. Omit to run against the active tab."),
+      tab_query: external_exports.string().optional().describe("Run against a specific tab without changing which tab this session treats as current. Same syntax as switch_to_tab: numeric index, URL substring, or title substring. Omit to run against this session's current tab. An explicit query may name a tab the session does not own."),
       timeout_ms: external_exports.number().int().min(1e3).optional().describe('Script execution timeout in milliseconds (default 30000). When the script exceeds this limit, execution is terminated via CDP Runtime.terminateExecution and the debugger is released cleanly. Without this, a hung script locks the debugger session indefinitely and every subsequent tool call fails with "Another debugger is already attached." Increase for large DOM traversals inside shadow roots; decrease when you want fast failure on scripts that might hang.'),
       frame: external_exports.string().optional().describe("Address a frame instead of the top document. Accepts anything list_frames prints: a CSS selector, a nested 'outer >>> inner' path, or a plain substring of the frame's src / title / id. Unlike every other frame parameter this one works for CROSS-ORIGIN frames as well: the script is injected into the frame under the extension's own host permissions rather than reached into from the parent, so the script's `document` IS the frame's document. Ambiguity (two frames loading the same URL) is reported, never guessed at.")
     },
@@ -27035,7 +27038,10 @@ async function main() {
         const response = await bridge.request({ type: "list_tabs" }, 3e3);
         const tabs = response.tabs;
         const active = tabs.find((t) => t.active);
-        const tabList = tabs.map((t) => `${t.index}. ${t.active ? "[active] " : ""}${t.title} \u2014 ${t.url}`).join("\n");
+        const tabList = tabs.map((t) => {
+          const marks = [t.active ? "[active]" : "", t.owned ? "[session]" : "", t.current ? "[current]" : ""].filter(Boolean).join(" ");
+          return `${t.index}. ${marks ? marks + " " : ""}${t.title} \u2014 ${t.url}`;
+        }).join("\n");
         return {
           messages: [{
             role: "user",
